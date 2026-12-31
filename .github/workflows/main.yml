@@ -1,0 +1,130 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # GitHub-hosted runners allow at most 360 minutes per job.
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop and require Network Level Authentication.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 1 -Force
+
+          # Limit RDP to Tailscale IPv4 peers (100.64.0.0/10).
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $rdpUser = if ([string]::IsNullOrWhiteSpace($env:RDP_USERNAME)) { "RDP" } else { $env:RDP_USERNAME.Trim() }
+          if ($rdpUser -notmatch '^[A-Za-z0-9_-]{1,20}$') {
+              throw "RDP_USERNAME must contain 1-20 letters, numbers, underscores, or hyphens. Do not include a domain or backslash."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "Configure the RDP_PASSWORD repository Actions secret before running this workflow."
+          }
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          if (Get-LocalUser -Name $rdpUser -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name $rdpUser -Password $securePass -AccountNeverExpires
+          } else {
+              New-LocalUser -Name $rdpUser -Password $securePass -AccountNeverExpires
+          }
+          foreach ($group in @("Administrators", "Remote Desktop Users")) {
+              $member = Get-LocalGroupMember -Group $group -ErrorAction Stop |
+                  Where-Object { $_.Name -eq "$env:COMPUTERNAME\$rdpUser" }
+              if (-not $member) {
+                  Add-LocalGroupMember -Group $group -Member $rdpUser
+              }
+          }
+
+          if (-not (Get-LocalUser -Name $rdpUser)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+          echo "RDP_USERNAME=$rdpUser" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+              throw "Configure the TAILSCALE_AUTH_KEY repository Actions secret before running this workflow."
+          }
+
+          # Bring up Tailscale with the provided auth key and set a unique hostname.
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale failed to start (exit code $LASTEXITCODE)."
+          }
+
+          # Wait for Tailscale to assign an IP.
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-Object -First 1)
+              if (-not $tsIP) {
+                  Start-Sleep -Seconds 5
+              }
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389.
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection (340 Minutes)
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USERNAME"
+          Write-Host "Password: use the value configured in the RDP_PASSWORD Actions secret"
+          Write-Host "==================`n"
+
+          # Stay within GitHub-hosted runner limits.
+          $endTime = (Get-Date).AddMinutes(340)
+          while ((Get-Date) -lt $endTime) {
+              $remaining = [math]::Round(($endTime - (Get-Date)).TotalMinutes)
+              Write-Host "[$(Get-Date)] RDP Active - $remaining minutes remaining"
+              Start-Sleep -Seconds 300
+          }
+          Write-Host "340-minute session completed."
