@@ -123,7 +123,7 @@ jobs:
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: .\RDP"
+          Write-Host "Username: RDP"
           Write-Host "Password: Configured in RDP_PASSWORD secret"
           Write-Host "==================`n"
           
